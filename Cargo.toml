@@ -25,6 +25,7 @@ opt-level = 3
 
 [features]
 cuda = ["dep:cudarc"]
+hip = []
 
 # Metal: the GPU search on macOS.
 [target.'cfg(target_os = "macos")'.dependencies]

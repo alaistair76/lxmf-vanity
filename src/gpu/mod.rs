@@ -11,13 +11,18 @@ use std::time::{Duration, Instant};
 use curve25519_dalek::{Scalar, constants::X25519_BASEPOINT};
 use ed25519_dalek::SigningKey;
 
-use crate::{Prefix, address_of_identity, name_hash, previous_scalar, random_start_scalar, step_scalar};
+use crate::{
+    Prefix, address_of_identity, name_hash, previous_scalar, random_start_scalar, step_scalar,
+};
 
 #[cfg(feature = "cuda")]
 mod cuda;
+#[cfg(feature = "hip")]
+mod hip;
 #[cfg(target_os = "macos")]
 mod metal;
 
+#[cfg(any(feature = "cuda", target_os = "macos"))]
 const COMMON: &str = include_str!("common.h");
 /// Hits recorded per launch; more than one matters only for the self-test.
 const MAX_HITS: u32 = 4096;
@@ -53,34 +58,35 @@ pub trait Backend {
 
 /// The kernel source for one backend: its entry points with common.h
 /// spliced in where they #include it.
+#[cfg(any(feature = "cuda", target_os = "macos"))]
 pub fn kernel_source(entry: &str, batch: u64) -> String {
-    format!("#define BATCH {batch}\n{}", entry.replace("#include \"common.h\"", COMMON))
+    format!(
+        "#define BATCH {batch}\n{}",
+        entry.replace("#include \"common.h\"", COMMON)
+    )
 }
 
 fn open_backend() -> Result<Box<dyn Backend>, String> {
     #[cfg(target_os = "macos")]
     return Ok(Box::new(metal::Metal::new()?));
-    #[cfg(all(feature = "cuda", not(target_os = "macos")))]
+    #[cfg(all(feature = "hip", not(target_os = "macos")))]
+    return Ok(Box::new(hip::Hip::new()?));
+    #[cfg(all(feature = "cuda", not(feature = "hip"), not(target_os = "macos")))]
     return Ok(Box::new(cuda::Cuda::new()?));
-    #[cfg(not(any(feature = "cuda", target_os = "macos")))]
-    Err("this build has no GPU support: on Linux, build with --features cuda".into())
+    #[cfg(not(any(feature = "cuda", feature = "hip", target_os = "macos")))]
+    Err("this build has no GPU support: on Linux, build with --features cuda or hip".into())
 }
 
 fn le_words(b: &[u8; 32]) -> [u32; 8] {
     core::array::from_fn(|i| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()))
 }
 
-/// Big-endian words of the address bytes the prefix fixes, and their mask.
+/// Big-endian words of the requested address digits and their mask.
 fn prefix_words(prefix: &Prefix) -> ([u32; 4], [u32; 4]) {
-    let mut want = [0u8; 16];
-    let mut mask = [0u8; 16];
-    for i in 0..prefix.nibbles {
-        let shift = if i % 2 == 0 { 4 } else { 0 };
-        mask[i / 2] |= 0xF << shift;
-        want[i / 2] |= ((prefix.bytes[i / 2] >> shift) & 0xF) << shift;
-    }
-    let words = |b: [u8; 16]| core::array::from_fn(|i| u32::from_be_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()));
-    (words(want), words(mask))
+    let words = |b: [u8; 16]| {
+        core::array::from_fn(|i| u32::from_be_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()))
+    };
+    (words(prefix.want), words(prefix.mask))
 }
 
 pub struct GpuSearch {
@@ -96,7 +102,9 @@ impl GpuSearch {
     /// Opens the GPU and gives each of its threads a random starting key.
     pub fn open() -> Result<GpuSearch, String> {
         let mut backend = open_backend()?;
-        let starts: Vec<[u8; 32]> = (0..backend.threads()).map(|_| random_start_scalar()).collect();
+        let starts: Vec<[u8; 32]> = (0..backend.threads())
+            .map(|_| random_start_scalar())
+            .collect();
         backend.init(&first_public_keys(&starts))?;
 
         let mut seed = [0u8; 32];
@@ -107,7 +115,9 @@ impl GpuSearch {
             backend,
             starts,
             seed,
-            ed: core::array::from_fn(|i| u32::from_be_bytes(ed_pub[i * 4..i * 4 + 4].try_into().unwrap())),
+            ed: core::array::from_fn(|i| {
+                u32::from_be_bytes(ed_pub[i * 4..i * 4 + 4].try_into().unwrap())
+            }),
             q: le_words(&(X25519_BASEPOINT * Scalar::from(8u8)).to_bytes()),
             name_hash: [
                 u32::from_be_bytes(nh[0..4].try_into().unwrap()),
@@ -118,10 +128,19 @@ impl GpuSearch {
     }
 
     pub fn describe(&self) -> String {
-        format!("{}: {} GPU threads", self.backend.describe(), self.backend.threads())
+        format!(
+            "{}: {} GPU threads",
+            self.backend.describe(),
+            self.backend.threads()
+        )
     }
 
-    fn launch(&mut self, prefix: &Prefix, iters: u32, dump_threads: u32) -> Result<(Vec<(u32, u64)>, Vec<u32>), String> {
+    fn launch(
+        &mut self,
+        prefix: &Prefix,
+        iters: u32,
+        dump_threads: u32,
+    ) -> Result<(Vec<(u32, u64)>, Vec<u32>), String> {
         let (want, mask) = prefix_words(prefix);
         self.backend.launch(&LaunchArgs {
             iters,
@@ -145,7 +164,13 @@ impl GpuSearch {
 
     /// Searches until this or another worker sets `found`, adding the keys
     /// tried to `tries`; a match goes in `hit`.
-    pub fn run(&mut self, prefix: &Prefix, found: &AtomicBool, tries: &AtomicU64, hit: &Mutex<Option<[u8; 64]>>) -> Result<(), String> {
+    pub fn run(
+        &mut self,
+        prefix: &Prefix,
+        found: &AtomicBool,
+        tries: &AtomicU64,
+        hit: &Mutex<Option<[u8; 64]>>,
+    ) -> Result<(), String> {
         let per_iter = self.backend.threads() as u64 * self.backend.batch();
         let mut iters = 1u32;
         while !found.load(Ordering::Relaxed) {
@@ -156,7 +181,9 @@ impl GpuSearch {
             if let Some(&(t, n)) = hits.first() {
                 let identity = self.identity(t, n);
                 if !prefix.matches(&address_of_identity(&identity)) {
-                    return Err(format!("GPU hit (thread {t}, key {n}) failed its CPU recheck: a kernel bug"));
+                    return Err(format!(
+                        "GPU hit (thread {t}, key {n}) failed its CPU recheck: a kernel bug"
+                    ));
                 }
                 let mut slot = hit.lock().unwrap();
                 if slot.is_none() {
@@ -185,24 +212,43 @@ impl GpuSearch {
                 let k = step_scalar(&self.starts[t as usize], i);
                 let expected = x25519_dalek::x25519(k, x25519_dalek::X25519_BASEPOINT_BYTES);
                 let base = ((t as u64 * batch + i) * 8) as usize;
-                let got: Vec<u8> = dumped[base..base + 8].iter().flat_map(|w| w.to_le_bytes()).collect();
+                let got: Vec<u8> = dumped[base..base + 8]
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect();
                 if got != expected {
                     return Err(format!("public key mismatch: thread {t}, key {i}"));
                 }
             }
         }
         if hits.len() < 100 {
-            return Err(format!("only {} hits for a 2-digit prefix; expected thousands", hits.len()));
+            return Err(format!(
+                "only {} hits for a 2-digit prefix; expected thousands",
+                hits.len()
+            ));
         }
         for &(t, n) in &hits {
             if !any.matches(&address_of_identity(&self.identity(t, n))) {
                 return Err(format!("hit (thread {t}, key {n}) failed its CPU recheck"));
             }
         }
+        let suffix = Prefix::parse_parts(None, Some("b0b")).unwrap();
+        let (suffix_hits, _) = self.launch(&suffix, 1, 0)?;
+        if suffix_hits.is_empty() {
+            return Err("no suffix hits found by GPU".into());
+        }
+        for &(t, n) in &suffix_hits {
+            if !suffix.matches(&address_of_identity(&self.identity(t, n))) {
+                return Err(format!(
+                    "suffix hit (thread {t}, key {n}) failed its CPU recheck"
+                ));
+            }
+        }
         Ok(format!(
-            "{} public keys match X25519, {} hits for 'b0' all recheck on the CPU.",
+            "{} public keys match X25519, {} prefix hits and {} suffix hits all recheck on the CPU.",
             dump_threads as u64 * batch,
-            hits.len()
+            hits.len(),
+            suffix_hits.len()
         ))
     }
 }
@@ -217,7 +263,12 @@ fn first_public_keys(starts: &[[u8; 32]]) -> Vec<u32> {
         for (keys, words) in starts.chunks(chunk).zip(out.chunks_mut(chunk * 16)) {
             s.spawn(move || {
                 for (k, w) in keys.iter().zip(words.chunks_mut(16)) {
-                    let u = |k: [u8; 32]| le_words(&x25519_dalek::x25519(k, x25519_dalek::X25519_BASEPOINT_BYTES));
+                    let u = |k: [u8; 32]| {
+                        le_words(&x25519_dalek::x25519(
+                            k,
+                            x25519_dalek::X25519_BASEPOINT_BYTES,
+                        ))
+                    };
                     w[..8].copy_from_slice(&u(previous_scalar(k)));
                     w[8..].copy_from_slice(&u(*k));
                 }

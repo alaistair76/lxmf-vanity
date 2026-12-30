@@ -1,6 +1,6 @@
 # lxmf-vanity
 
-Finds a [Reticulum](https://reticulum.network) identity whose LXMF address starts with a chosen hex prefix, such as `b00b1e5…` or `0000000000…`, on CPU cores, an Apple GPU (Metal), an NVIDIA GPU (CUDA), or several GPU machines at once. The result is a standard 64-byte Reticulum identity file that you can load into Sideband, MeshChat or NomadNet.
+Finds a [Reticulum](https://reticulum.network) identity whose LXMF address matches a chosen hex prefix, suffix, or both, on CPU cores, an Apple GPU (Metal), an NVIDIA GPU (CUDA), or several GPU machines at once. The result is a standard 64-byte Reticulum identity file that you can load into Sideband, MeshChat or NomadNet.
 
 ```sh
 cargo build --release
@@ -8,9 +8,28 @@ cargo build --release
 rnid -i b00b1e5.identity -H lxmf.delivery    # confirm the address
 ```
 
+For a suffix, use `--suffix`. You can search for either end or both ends of
+the 32-digit address:
+
+```sh
+./target/release/lxmf-vanity --suffix beef
+./target/release/lxmf-vanity b00b --suffix beef
+```
+
+These save to `suffix-beef.identity` and `b00b-beef.identity`, respectively.
+The prefix and suffix together may contain at most 32 hex digits. Each fixed
+digit multiplies the average search time by 16.
+
+On an AMD GPU with ROCm installed, build the HIP backend with
+`cargo build --release --features hip`, then run
+`./target/release/lxmf-vanity --gpu b00b --suffix beef`.
+Run `./target/release/lxmf-vanity --gpu-self-test` first to compare GPU
+results with the CPU. `hipcc` defaults to `/opt/rocm/bin/hipcc`; set `HIPCC`
+when it is elsewhere. The HIP backend currently uses the first ROCm device.
+
 The identity file holds the private key, so it's written readable only by you. Keep it private, and never commit it (`.gitignore` excludes `*.identity`).
 
-Prefixes are hex only: 0–9 and a–f (zero, not the letter O).
+Prefixes and suffixes are hex only: 0–9 and a–f (zero, not the letter O).
 
 ## How long it takes
 
